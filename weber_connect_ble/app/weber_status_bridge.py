@@ -37,7 +37,8 @@ DEFAULT_PAIRING_SUMMARY = Path("weber_probe/weber_android_pairing_summary.json")
 DEFAULT_JSON_OUT = Path("weber_probe/weber_status_latest.json")
 DEFAULT_TOPIC_ROOT = "weber_connect"
 STATE_TOPIC_SUFFIX = "state"
-VERSION = "0.1.0"
+VERSION = "0.1.2"
+BLUEZ_ERROR_IN_PROGRESS = "org.bluez.Error.InProgress"
 HEX_16_BYTES_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 LOGGER = logging.getLogger("weber_connect_bridge")
 
@@ -400,8 +401,66 @@ def mqtt_publish(args: argparse.Namespace, state: dict[str, Any], summary: dict[
     client.disconnect()
 
 
+def is_bluez_in_progress(exc: BaseException) -> bool:
+    """True if BlueZ refused a call because an earlier one never finished."""
+    if getattr(exc, "dbus_error", None) == BLUEZ_ERROR_IN_PROGRESS:
+        return True
+    return BLUEZ_ERROR_IN_PROGRESS in str(exc)
+
+
+def is_device_not_found(exc: BaseException) -> bool:
+    return type(exc).__name__ == "BleakDeviceNotFoundError"
+
+
+async def find_hub(address: str, timeout: float) -> Any:
+    """Scan once for the hub and return its BLEDevice.
+
+    Connecting with a BLEDevice instead of an address string lets bleak skip
+    the discovery it otherwise runs before every connection.
+    """
+    from bleak import BleakScanner
+
+    device = await BleakScanner.find_device_by_address(address, timeout=timeout)
+    if device is None:
+        from bleak.exc import BleakDeviceNotFoundError
+
+        raise BleakDeviceNotFoundError(address, f"Device with address {address} was not found.")
+    return device
+
+
+async def reset_bluez_session() -> bool:
+    """Drop this process's D-Bus connection to BlueZ so bluetoothd forgets it.
+
+    bluetoothd keeps one discovery session per D-Bus sender. When a stop of that
+    session never completes, every later StartDiscovery from the same sender is
+    answered with org.bluez.Error.InProgress until the sender goes away, which
+    is why restarting the add-on cleared the error. Closing bleak's shared
+    connection does the same without a restart; bleak opens a new one on the
+    next call.
+    """
+    try:
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+    except ImportError:
+        return False
+    try:
+        manager = await get_global_bluez_manager()
+        bus = getattr(manager, "_bus", None)
+        if bus is None or not bus.connected:
+            return False
+        bus.disconnect()
+        try:
+            await asyncio.wait_for(bus.wait_for_disconnect(), timeout=5)
+        except Exception:
+            pass
+    except Exception as exc:
+        LOGGER.warning("Could not reset the BlueZ D-Bus session: %r", exc)
+        return False
+    LOGGER.info("Reset the D-Bus session to BlueZ to clear a stuck operation")
+    return True
+
+
 async def read_status_once(
-    address: str,
+    address: Any,
     companion_id: str,
     version: int,
     listen_seconds: float,
@@ -471,7 +530,7 @@ async def read_status_once(
 
         return {
             "read_at": utc_now(),
-            "address": address,
+            "address": getattr(address, "address", address),
             "connected": client.is_connected,
             "message_version": version,
             "nonce_sha256_note": "nonce omitted; generated per run",

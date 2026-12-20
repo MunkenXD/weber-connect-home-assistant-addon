@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.2
+
+- Recovers by itself from "Hub unreachable: [org.bluez.Error.InProgress]
+  Operation already in progress". The bridge now resets its D-Bus session to
+  BlueZ and retries, which clears a discovery session that bluetoothd left
+  stuck; before, only restarting the add-on helped. If Bluetooth stays busy
+  through 10 resets in a row, the add-on exits so the Supervisor watchdog can
+  restart it (turn on **Watchdog** on the add-on's Info page).
+- Scans for the hub only when BlueZ no longer knows it, instead of before
+  every read (every 30 s by default), which makes the stuck state much rarer.
+- Requires bleak 3.1 or later, which also recovers from a rejected
+  StopDiscovery (hbldh/bleak#2021).
+
+## 0.1.1
+
+- Handles a missing hub software revision gracefully.
+- Builds the add-on locally instead of pulling a prebuilt image.
+
 ## 0.1.0
 
 First public release.
