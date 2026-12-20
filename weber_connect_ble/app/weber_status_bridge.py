@@ -37,7 +37,7 @@ DEFAULT_PAIRING_SUMMARY = Path("weber_probe/weber_android_pairing_summary.json")
 DEFAULT_JSON_OUT = Path("weber_probe/weber_status_latest.json")
 DEFAULT_TOPIC_ROOT = "weber_connect"
 STATE_TOPIC_SUFFIX = "state"
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 BLUEZ_ERROR_IN_PROGRESS = "org.bluez.Error.InProgress"
 HEX_16_BYTES_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 LOGGER = logging.getLogger("weber_connect_bridge")
@@ -456,6 +456,59 @@ async def reset_bluez_session() -> bool:
         LOGGER.warning("Could not reset the BlueZ D-Bus session: %r", exc)
         return False
     LOGGER.info("Reset the D-Bus session to BlueZ to clear a stuck operation")
+    return True
+
+
+async def power_cycle_adapter(off_seconds: float = 3.0) -> bool:
+    """Turn the Bluetooth adapter off and on again through BlueZ.
+
+    When bluetoothd's discovery state is stuck (bluez/bluez#807, fixed in
+    BlueZ 5.88), bleak reports that scanning will not work until the adapter
+    is power cycled or bluetoothd is restarted. Toggling Adapter1.Powered is
+    the power cycle; it is what rebooting the host did for this error.
+    """
+    try:
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+        from dbus_fast import BusType, Message, MessageType, Variant
+        from dbus_fast.aio import MessageBus
+    except ImportError:
+        return False
+
+    try:
+        manager = await get_global_bluez_manager()
+        adapter_path = manager.get_default_adapter()
+    except Exception as exc:
+        LOGGER.warning("Could not find the Bluetooth adapter to power cycle: %r", exc)
+        return False
+
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+
+        async def set_powered(value: bool) -> None:
+            reply = await bus.call(
+                Message(
+                    destination="org.bluez",
+                    path=adapter_path,
+                    interface="org.freedesktop.DBus.Properties",
+                    member="Set",
+                    signature="ssv",
+                    body=["org.bluez.Adapter1", "Powered", Variant("b", value)],
+                )
+            )
+            if reply is None or reply.message_type == MessageType.ERROR:
+                body = reply.body if reply is not None else None
+                raise RuntimeError(f"Setting Powered={value} on {adapter_path} failed: {body}")
+
+        LOGGER.warning("Power cycling Bluetooth adapter %s to clear stuck discovery", adapter_path)
+        await set_powered(False)
+        await asyncio.sleep(off_seconds)
+        await set_powered(True)
+    except Exception as exc:
+        LOGGER.error("Could not power cycle Bluetooth adapter %s: %r", adapter_path, exc)
+        return False
+    finally:
+        bus.disconnect()
+    LOGGER.info("Bluetooth adapter %s is powered on again", adapter_path)
     return True
 
 

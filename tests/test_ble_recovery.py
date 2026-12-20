@@ -62,9 +62,12 @@ class PanelRecoveryTests(unittest.TestCase):
         self.controller.settings["address"] = ADDRESS
         self.find_hub = mock.AsyncMock(return_value=object())
         self.reset = mock.AsyncMock(return_value=True)
+        self.power_cycle = mock.AsyncMock(return_value=False)
         for target, value in (
             ("find_hub", self.find_hub),
             ("reset_bluez_session", self.reset),
+            ("power_cycle_adapter", self.power_cycle),
+            ("POWER_CYCLE_SETTLE_SECONDS", 0),
             ("build_state", mock.Mock(return_value={})),
             ("write_json_atomic", mock.Mock()),
         ):
@@ -118,6 +121,31 @@ class PanelRecoveryTests(unittest.TestCase):
         self.run_cycle(read)
         self.assertIsNotNone(self.controller.fatal_error)
         self.assertFalse(self.controller.last_read_ok)
+
+    def test_stuck_adapter_is_power_cycled(self) -> None:
+        self.power_cycle.return_value = True
+        read = mock.AsyncMock(
+            side_effect=[RuntimeError(IN_PROGRESS), RuntimeError(IN_PROGRESS), status_result()]
+        )
+        self.run_cycle(read)
+        self.power_cycle.assert_awaited_once()
+        self.assertTrue(self.controller.last_read_ok)
+        self.assertEqual(self.controller._in_progress_failures, 0)
+
+    def test_power_cycle_is_rate_limited(self) -> None:
+        self.power_cycle.return_value = True
+        read = mock.AsyncMock(side_effect=RuntimeError(IN_PROGRESS))
+        for _ in range(3):
+            self.run_cycle(read)
+        self.power_cycle.assert_awaited_once()
+        self.assertFalse(self.controller.last_read_ok)
+
+    def test_no_restart_while_power_cycling_works(self) -> None:
+        self.power_cycle.return_value = True
+        read = mock.AsyncMock(side_effect=RuntimeError(IN_PROGRESS))
+        for _ in range(panel.IN_PROGRESS_EXIT_AFTER + 2):
+            self.run_cycle(read)
+        self.assertIsNone(self.controller.fatal_error)
 
     def test_run_stops_after_fatal_error(self) -> None:
         read = mock.AsyncMock(side_effect=RuntimeError(IN_PROGRESS))

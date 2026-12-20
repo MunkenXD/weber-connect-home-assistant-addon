@@ -35,6 +35,7 @@ from weber_status_bridge import (
     is_bluez_in_progress,
     is_device_not_found,
     load_pairing_summary,
+    power_cycle_adapter,
     mqtt_publish,
     read_status_once,
     release_ble_connection,
@@ -56,6 +57,10 @@ MAX_PROBES = 4
 # exit so the Supervisor watchdog restarts the add-on.
 IN_PROGRESS_EXIT_AFTER = 10
 IN_PROGRESS_RETRY_DELAY = 5.0
+# Power cycling the adapter also interrupts Home Assistant's own Bluetooth use
+# of it, so do it at most this often.
+POWER_CYCLE_MIN_INTERVAL = 600.0
+POWER_CYCLE_SETTLE_SECONDS = 10.0
 
 DEFAULT_SETTINGS = {
     "address": None,
@@ -110,6 +115,8 @@ class HubController:
         self._wake = asyncio.Event()
         self._hub_device: Any = None
         self._in_progress_failures = 0
+        self._last_power_cycle: float | None = None
+        self._power_cycle_works = True
         self.fatal_error: str | None = None
 
         self._load()
@@ -422,8 +429,21 @@ class HubController:
         try:
             result = await self._read_hub()
         except Exception as exc:
+            if is_bluez_in_progress(exc) and await self._power_cycle_adapter():
+                try:
+                    result = await self._read_hub()
+                except Exception as retry_exc:
+                    exc = retry_exc
+                else:
+                    LOGGER.info("Hub reachable again after power cycling the adapter")
+                    return result
             if is_bluez_in_progress(exc):
-                if self._in_progress_failures >= IN_PROGRESS_EXIT_AFTER:
+                # Restarting the add-on only helps when the adapter cannot be
+                # power cycled from here; otherwise keep power cycling.
+                if (
+                    self._in_progress_failures >= IN_PROGRESS_EXIT_AFTER
+                    and not self._power_cycle_works
+                ):
                     self.fatal_error = (
                         "Bluetooth stayed busy after "
                         f"{self._in_progress_failures} resets; restarting the add-on"
@@ -432,9 +452,26 @@ class HubController:
                     self._wake.set()
             else:
                 LOGGER.warning("Retry after BlueZ reset failed: %r", exc)
-            raise
+            raise exc
         LOGGER.info("Hub reachable again after resetting the BlueZ session")
         return result
+
+    async def _power_cycle_adapter(self) -> bool:
+        """Power cycle the adapter, unless that was done recently."""
+        now = time.monotonic()
+        if (
+            self._last_power_cycle is not None
+            and now - self._last_power_cycle < POWER_CYCLE_MIN_INTERVAL
+        ):
+            return False
+        self._last_power_cycle = now
+        self._hub_device = None
+        self._power_cycle_works = await power_cycle_adapter()
+        if not self._power_cycle_works:
+            return False
+        await reset_bluez_session()
+        await asyncio.sleep(POWER_CYCLE_SETTLE_SECONDS)
+        return True
 
     async def _read_cycle(self) -> None:
         async with self._ble_lock:

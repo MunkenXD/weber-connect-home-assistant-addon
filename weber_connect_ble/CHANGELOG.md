@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3
+
+- Power cycles the Bluetooth adapter when bluetoothd's discovery state is
+  stuck ("scanning will not work until the adapter is power cycled or
+  bluetoothd is restarted", bluez/bluez#807, fixed in BlueZ 5.88). Resetting
+  the D-Bus session or restarting the add-on does not clear that state; before,
+  only rebooting the host did. Done at most once every 10 minutes, since it
+  briefly interrupts other Bluetooth use of the same adapter.
+- Exits for a watchdog restart only when the adapter cannot be power cycled.
+
 ## 0.1.2
 
 - Recovers by itself from "Hub unreachable: [org.bluez.Error.InProgress]
