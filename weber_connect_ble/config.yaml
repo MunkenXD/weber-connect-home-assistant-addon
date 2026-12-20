@@ -1,6 +1,6 @@
 name: Weber Connect BLE Bridge
 slug: weber_connect_ble
-version: 0.1.1
+version: 0.1.2
 stage: stable
 description: Local BLE bridge for Weber Connect probe telemetry in Home Assistant.
 url: https://github.com/ProspectOre/weber-connect-home-assistant-addon/tree/main/weber_connect_ble

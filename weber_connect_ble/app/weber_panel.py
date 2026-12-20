@@ -31,10 +31,14 @@ from weber_ble_scan import scan as ble_scan
 from weber_status_bridge import (
     VERSION,
     build_state,
+    find_hub,
+    is_bluez_in_progress,
+    is_device_not_found,
     load_pairing_summary,
     mqtt_publish,
     read_status_once,
     release_ble_connection,
+    reset_bluez_session,
     write_json_atomic,
 )
 
@@ -48,6 +52,10 @@ BLE_TIMEOUT = 20.0
 PAIR_LISTEN_SECONDS = 90.0
 SCAN_SECONDS = 20.0
 MAX_PROBES = 4
+# After this many InProgress failures in a row, even with a fresh D-Bus session,
+# exit so the Supervisor watchdog restarts the add-on.
+IN_PROGRESS_EXIT_AFTER = 10
+IN_PROGRESS_RETRY_DELAY = 5.0
 
 DEFAULT_SETTINGS = {
     "address": None,
@@ -100,6 +108,9 @@ class HubController:
 
         self._ble_lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        self._hub_device: Any = None
+        self._in_progress_failures = 0
+        self.fatal_error: str | None = None
 
         self._load()
 
@@ -295,6 +306,7 @@ class HubController:
                 write_json_private(self.summary_file, summary, mode=0o600)
                 self.summary = summary
                 self.settings["address"] = address
+                self._hub_device = None
                 self._save_settings()
                 self.last_read_at = None
                 self.last_read_ok = False
@@ -348,6 +360,7 @@ class HubController:
         self.handoff_active = False
         self.handoff_until = None
         self.summary = None
+        self._hub_device = None
         self.settings["address"] = None
         self._save_settings()
         self.last_state = {}
@@ -373,25 +386,74 @@ class HubController:
 
     # -- bridge loop ---------------------------------------------------------
 
+    async def _read_hub(self) -> dict[str, Any]:
+        """Connect, read one status and disconnect.
+
+        The hub's BLEDevice is kept between cycles so bleak does not start a new
+        Bluetooth discovery before every read (every 30 s by default). A scan
+        only runs again when BlueZ has forgotten the hub.
+        """
+        if self._hub_device is None:
+            self._hub_device = await find_hub(self.address, BLE_TIMEOUT)
+        try:
+            return await read_status_once(
+                address=self._hub_device,
+                companion_id=self.summary["companion_id"],
+                version=BRIDGE_MESSAGE_VERSION,
+                listen_seconds=LISTEN_SECONDS,
+                timeout=BLE_TIMEOUT,
+                write_without_response=False,
+            )
+        except Exception as exc:
+            if is_device_not_found(exc):
+                self._hub_device = None
+            raise
+
+    async def _recover_in_progress(self) -> dict[str, Any] | None:
+        """Clear a stuck BlueZ operation and try once more."""
+        self._in_progress_failures += 1
+        LOGGER.warning(
+            "BlueZ reports an operation already in progress (%s in a row); resetting the session",
+            self._in_progress_failures,
+        )
+        self._hub_device = None
+        await reset_bluez_session()
+        await asyncio.sleep(IN_PROGRESS_RETRY_DELAY)
+        try:
+            result = await self._read_hub()
+        except Exception as exc:
+            if is_bluez_in_progress(exc):
+                if self._in_progress_failures >= IN_PROGRESS_EXIT_AFTER:
+                    self.fatal_error = (
+                        "Bluetooth stayed busy after "
+                        f"{self._in_progress_failures} resets; restarting the add-on"
+                    )
+                    LOGGER.error(self.fatal_error)
+                    self._wake.set()
+            else:
+                LOGGER.warning("Retry after BlueZ reset failed: %r", exc)
+            raise
+        LOGGER.info("Hub reachable again after resetting the BlueZ session")
+        return result
+
     async def _read_cycle(self) -> None:
         async with self._ble_lock:
             if not self._can_bridge():
                 return
             try:
-                result = await read_status_once(
-                    address=self.address,
-                    companion_id=self.summary["companion_id"],
-                    version=BRIDGE_MESSAGE_VERSION,
-                    listen_seconds=LISTEN_SECONDS,
-                    timeout=BLE_TIMEOUT,
-                    write_without_response=False,
-                )
+                try:
+                    result = await self._read_hub()
+                except Exception as exc:
+                    if not is_bluez_in_progress(exc):
+                        raise
+                    result = await self._recover_in_progress()
             except Exception as exc:
                 self.last_read_ok = False
                 self.last_error = f"Could not reach the hub: {exc}"
                 self.last_read_at = utc_now()
                 LOGGER.warning("Read failed: %r", exc)
                 return
+            self._in_progress_failures = 0
 
         latest = result.get("latest_status")
         self.last_read_at = utc_now()
@@ -441,6 +503,8 @@ class HubController:
             self._wake.clear()
             if self._can_bridge():
                 await self._read_cycle()
+                if self.fatal_error:
+                    return
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=self.settings["poll_seconds"])
                 except asyncio.TimeoutError:
@@ -574,7 +638,8 @@ async def serve(args: argparse.Namespace) -> int:
             raise
     finally:
         httpd.shutdown()
-    return 0
+    # A non-zero exit lets the Supervisor watchdog restart the add-on.
+    return 1 if controller.fatal_error else 0
 
 
 def main() -> int:
